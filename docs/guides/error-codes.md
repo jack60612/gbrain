@@ -913,6 +913,30 @@ More: [docs/designs/BELIEF_LEDGER.md#65-purge-removal-from-active-memory-never-a
 |---|---|---|---|---|---|---|
 | Benchmark rule check unknown op. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
 
+### blocked_secrets
+
+<a id="blocked_secrets"></a>
+
+| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
+|---|---|---|---|---|---|---|
+| A managed push found a secret in committed content; nothing was pushed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Redact the committed content, or review and allowlist the finding before retrying. | user | `repeat the read that failed` | 1 | no |
+
+### blocked_tracked_deny
+
+<a id="blocked_tracked_deny"></a>
+
+| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
+|---|---|---|---|---|---|---|
+| A managed push found a deny-listed path in committed content; nothing was pushed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Remove the tracked deny-listed file in a reviewed commit before retrying. | user | `repeat the read that failed` | 1 | no |
+
+### blocked_unscannable
+
+<a id="blocked_unscannable"></a>
+
+| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
+|---|---|---|---|---|---|---|
+| A managed push could not scan committed content; nothing was pushed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Restore readable objects under the scan size cap or review an explicit path allowlist before retrying. | user | `repeat the read that failed` | 1 | no |
+
 ### body_staging_expired
 
 <a id="body_staging_expired"></a>
