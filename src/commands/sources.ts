@@ -81,6 +81,7 @@ import { isSyncStrategy } from '../core/sync.ts';
 import { pullStrategyOf } from '../core/git-remote.ts';
 import { isValidSourceId } from '../core/source-id.ts';
 import { opError } from '../core/ops/contract.ts';
+import { runManagedPush } from './sources-managed-push.ts';
 
 // ── Validation ──────────────────────────────────────────────
 
@@ -621,6 +622,8 @@ async function runPush(engine: BrainEngine, args: string[]): Promise<void> {
     dir = src.local_path;
     pullStrategy = pullStrategyOf(parseConfig(src.config));
   }
+
+  if (await runManagedPush(engine, { id, path, dir: dir!, branch, message, allowUnverified, scanTimeout, json })) return;
 
   const { workspacePush, formatBlockedSecrets } = await import('../core/workspace-push.ts');
   const { SCAN_ALLOW_FILENAME } = await import('../core/secret-scan.ts');

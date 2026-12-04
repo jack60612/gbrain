@@ -18,7 +18,8 @@ import { supersededBy } from './import-deferral.ts';
 import { rangeSecretRefusal, scanRange } from '../git/range-secret-scan.ts';
 import { pushableHead } from '../git/commit-ledger.ts';
 import { onPushMode } from '../git/redact-unpushed.ts';
-import { BACKGROUND_BUDGET_FACTOR, backgroundPublish, clearBackgroundPublish, overBudget, startBackgroundPublish } from '../git/background-publish.ts';
+import { BACKGROUND_BUDGET_FACTOR, backgroundPublish, clearBackgroundPublish, overBudget } from '../git/background-publish.ts';
+import { scanCommittedHead } from './committed-head-scan.ts';
 
 /** An index lock younger than this is contention; an older one is reported as stale. */
 const INDEX_LOCK_GRACE_MS = 10 * 60 * 1000;
@@ -641,28 +642,10 @@ const STALE_LEASE = /\[rejected\][^\n]*\(stale info\)/;
 const OWNER_SCAN_BUDGET_MS = 10_000;
 
 /**
- * Push the current branch to its tracking remote. A plain push is tried first (idempotent, cannot import remote
- * content). #7010: when the remote moved (a non-fast-forward rejection), the push goes through the shared-checkout
- * publish (`commitAndPush` with `keepCheckout`), which merges the remote commits in memory and pushes the merge
- * without moving the checkout, so `gbrain sources refresh` stays the only importer of remote files. That publish
- * runs synchronously; it starts only after the remote answered this push. Both sides changing one file holds the
- * effect with `integrate_conflict` and the user's choice as its fix.
- * #8896: a script's plain `git commit` in the checkout never passed the write path's scan, so both paths scan what
- * they publish. The plain push reads the remote branch tip (`git ls-remote`, never a possibly stale tracking ref,
- * which would hide a commit a rewound remote no longer has), scans exactly `<tip>..<HEAD sha>` and pushes that sha
- * only as a fast-forward of the tip, leased on it; a tip that is not an ancestor, or a remote that moves before the
- * push lands, goes to the shared publish, which fetches first and runs with `--scan-secrets`. A remote with no such
- * branch (a first push to a new remote) gets HEAD's whole history scanned and the branch created only if it does not
- * exist yet. A finding, an unscannable file or a commit changing what the scan sees holds the effect with
- * `publish_secret_found`; a range git cannot read in full holds it with `publish_scan_unreadable`. The in-process scan
- * runs synchronously on the owner's event loop, so it gets `scanBudgetMs` (well inside the consumer heartbeat's live
- * window); a range it cannot finish in that time goes to the shared publish, whose child process scans with the full budget,
- * except a whole history for a missing branch, which holds the effect with `publish_scan_unreadable` naming the upstream.
- * GST-2988: with `secrets.on_push` redact (the default) a `publish_secret_found` range goes to the shared publish too,
- * whose child rebuilds the unpushed commits with store markers (git/redact-unpushed.ts) and pushes them; the result
- * carries `redaction` so the caller drains the spool into the store. The push target stays below a held commit (D10).
- * A redaction or scan that runs past its budget there is retried once in a detached child with 2x the budget
- * (git/background-publish.ts); meanwhile this root's effects wait as a dependency and other roots go on.
+ * Scan the immutable pushable commit against the live remote tip, then push exactly
+ * that commit under a lease. Changed committed blobs and unpublished history are
+ * both scanned. A changed remote or scan timeout fails closed: no merge, redaction,
+ * new commit or unscanned fallback may be published from this path.
  */
 export type PushRedaction = { values: number; rebuilt: number; notices?: unknown[] } & Record<string, unknown>;
 export async function pushGitRoot(root: string, signal?: AbortSignal, scanBudgetMs = OWNER_SCAN_BUDGET_MS): Promise<{ push: 'committed'; integrated?: number; redaction?: PushRedaction } | { push: 'skipped'; reason: 'no_tracking_remote' }> {
@@ -684,12 +667,23 @@ export async function pushGitRoot(root: string, signal?: AbortSignal, scanBudget
     const listed = await git(session, ['ls-remote', '--', remote.stdout.trim(), ref]);
     if (listed.code !== 0) throw unavailable();
     const tip = listed.stdout.split('\n').map(line => line.split('\t')).find(([, name]) => name === ref)?.[0] ?? '';
+    const readableTip = tip ? await git(session, ['cat-file', '-e', `${tip}^{commit}`]) : null;
+    try {
+      await scanCommittedHead(session, sha, readableTip?.code === 0 ? tip : null);
+    } catch (error) {
+      if (!(error instanceof OperationError)) throw error;
+      if (!['blocked_secrets', 'blocked_tracked_deny', 'blocked_unscannable'].includes(error.code)) throw error;
+      const held = heldSecret(root, opError(error.code === 'blocked_unscannable' ? 'publish_scan_unreadable' : 'publish_secret_found',
+        error.message, error.suggestion ?? 'Nothing was pushed.'));
+      held.reason = error.code;
+      throw held;
+    }
     if (redact) fromBackground = settleBackground(root, tip);
     if (!tip || (await git(session, ['merge-base', '--is-ancestor', tip, sha])).code === 0) {
       const scan = scanRange(root, tip, sha, scanBudgetMs);
       if (!scan.timed_out) {
         const refusal = rangeSecretRefusal(root, tip, sha, scan);
-        if (refusal && (refusal.code !== 'publish_secret_found' || onPushMode() !== 'redact')) throw heldSecret(root, refusal);
+        if (refusal) throw heldSecret(root, refusal);
         if (!refusal) {
           signal?.throwIfAborted();
           const push = await git(session, ['push', `--force-with-lease=${ref}:${tip}`, '--', remote.stdout.trim(), `${sha}:${ref}`]);
@@ -706,7 +700,7 @@ export async function pushGitRoot(root: string, signal?: AbortSignal, scanBudget
           docs: 'docs/guides/shared-checkout-git.md#publish_scan_unreadable' } }));
     }
     signal?.throwIfAborted();
-    return publishKeepingCheckout(root, signal, sha, tip);
+    throw unavailable();
   });
   return fromBackground && result.push === 'committed' && !('redaction' in result && result.redaction) ? { ...result, redaction: fromBackground } : result;
 }
@@ -742,59 +736,6 @@ function backgroundRunning(root: string): OperationError {
     'Nothing to do: the effects retry on their own once the background publish finishes. Other roots are not held.', { retryable: true });
 }
 
-/** #7010: the bound on one keep-checkout publish (a fetch, an in-memory merge and a push, repeated while the remote keeps moving). */
-const KEEP_CHECKOUT_PUBLISH_TIMEOUT_MS = 600_000;
-
-/**
- * #7010: run the shared publish in a child `gbrain git commit-push --push-only --keep-checkout`. The shared publish is
- * synchronous (fetches and pushes block for up to minutes), so it never runs on the owner's event loop, where it
- * would stall lease renewals. The child is this process's own executable, never a `gbrain` found on PATH (an older
- * install would not know the flag); a busy publish lock fails at once and the effect retries.
- */
-async function publishKeepingCheckout(root: string, signal?: AbortSignal, head?: string, remoteTip = ''): Promise<{ push: 'committed'; integrated?: number; redaction?: PushRedaction }> {
-  const { CHILD_ENV, resolveChildCliInvocation } = await import('../minions/job-isolation.ts');
-  const cli = resolveChildCliInvocation(process.env, process.execPath, process.argv[1], () => null);
-  if (!cli) throw opError('git_push_unavailable', 'The canonical commit is durable locally; its push will retry.',
-    `The remote branch moved, and publishing over it runs gbrain git commit-push --push-only --keep-checkout, but this process could not locate its own gbrain executable (set ${CHILD_ENV.childCliOverride} to it). Nothing is lost locally.`,
-    { fix: effectStatusFix });
-  const child = await execFileBounded(cli.cmd, [...cli.argsPrefix, 'git', 'commit-push', '--push-only', '--keep-checkout', '--scan-secrets', '--path', root, '--json'], {
-    timeout: KEEP_CHECKOUT_PUBLISH_TIMEOUT_MS, termGraceMs: GIT_TERM_GRACE_MS, maxBuffer: 1024 * 1024, signal,
-    env: { ...process.env, GBRAIN_PUBLISH_LOCK_WAIT_SECONDS: '0', GBRAIN_PUSH_LOCK_WAIT_SECONDS: '0' },
-  });
-  signal?.throwIfAborted();
-  let doc: Record<string, unknown> | null = null;
-  try { doc = JSON.parse(child.stdout.trim()); } catch { /* reported below */ }
-  if (!child.error && doc?.outcome === 'pushed') return { push: 'committed', ...(Number(doc.integrated) ? { integrated: Number(doc.integrated) } : {}),
-    ...(doc.redaction && typeof doc.redaction === 'object' ? { redaction: { ...(doc.redaction as PushRedaction), ...(Array.isArray(doc.notices) ? { notices: doc.notices } : {}) } } : {}) };
-  if (doc && typeof doc.code === 'string' && typeof doc.message === 'string') {
-    if (head && onPushMode() === 'redact' && overBudget(doc.code, typeof doc.detail === 'string' ? doc.detail : null)) {
-      startBackgroundPublish(root, head, remoteTip, cli);
-      throw backgroundRunning(root);
-    }
-    const error = opError(doc.code as Parameters<typeof opError>[0], doc.message, typeof doc.suggestion === 'string' ? doc.suggestion : '',
-      { ...(typeof doc.detail === 'string' ? { detail: doc.detail } : {}), ...(doc.fix ? { fix: doc.fix as Action } : {}), retryable: doc.retryable === true });
-    throw error.code === 'integrate_conflict' ? heldConflict(root, error) : error.code === 'publish_secret_found' || error.code === 'publish_scan_unreadable' ? heldSecret(root, error) : error;
-  }
-  throw opError('push_unconfirmed', 'The canonical commit is durable locally; its push will retry.',
-    `The remote branch moved and the keep-checkout publish did not report a push (${child.error ? `exit ${String(child.error.code ?? child.error.signal ?? 'unknown')}` : `outcome ${String(doc?.outcome ?? 'unreadable')}`}: ${child.stderr.trim().slice(0, 300) || 'no detail'}). Nothing is lost locally; the worker pushes again on a later pass.`,
-    { fix: effectStatusFix, retryable: true });
-}
-
-/**
- * #7010: a true conflict holds the checkout's Git effects (they retry, then park) until the user picks a side.
- * The fix keeps the shared publish's choice command (`--keep-checkout`, so the checkout stays put) and adds the
- * retry of parked effects and a read-only verify.
- */
-function heldConflict(root: string, error: OperationError): OperationError {
-  const fix = error.fix as Action | undefined;
-  const held = opError('integrate_conflict', `Git backups of canonical page writes are held: ${error.message}`,
-    `${error.suggestion ?? ''} The page writes themselves are committed in the database and in local commits; nothing is lost, and nothing is pushed from ${root} until the conflict is resolved. After the choice is pushed, gbrain sources writer retry-effects with --parked-pushes for the source this checkout backs (gbrain sources writer status names it) retries the Git effects that parked meanwhile, and gbrain sources refresh for that source brings the merged remote files into the checkout.`,
-    { ...(error.detail ? { detail: error.detail } : {}), fix: { ...(fix ?? { ask_user: true, consent: [], actor: 'user', requires_exclusive: false,
-      why: 'Choosing which version of a file wins discards the other side; ask the user before resolving.' }),
-    user_message: `${fix?.user_message ?? 'This machine and the remote changed the same file.'} Until you choose, Git backups of new page writes from ${root} are held (nothing is lost; the database has every write).`,
-    verify: { argv: ['gbrain', 'sources', 'writer', 'status', '--json'] } } });
-  return held;
-}
 
 /**
  * #8896: a secret scan that refuses the unpublished commits (`publish_secret_found`) or cannot read them all

@@ -126,6 +126,7 @@ async function runPushCli(engine: BrainEngine, args: string[]): Promise<CliRun> 
 function stubEngine(rows: Array<Record<string, unknown>>, calls: unknown[][] = []): BrainEngine {
   return {
     executeRaw: async (_sql: string, params?: unknown[]) => {
+      if (_sql.includes('persistence_brain')) return [{ enabled: false }];
       calls.push(params ?? []);
       return rows;
     },
