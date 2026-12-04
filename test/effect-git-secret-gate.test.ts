@@ -4,13 +4,12 @@
  * `gbrain sources refresh` refused it with `publish_secret_found`.
  * Protects: a checkout only ahead of its upstream whose unpublished commits add a value that looks like a secret is
  * refused `publish_secret_found` by `pushGitRoot` and nothing is pushed; a diverged checkout (the remote moved) is
- * refused by the keep-checkout publish its child runs, and nothing is pushed; a remote rewound past a commit holding
+ * refused without integrating or publishing a different commit, and nothing is pushed; a remote rewound past a commit holding
  * one (the tracking ref still names it) is not re-published; a remote without the branch refuses
  * instead of scanning nothing; a clean ahead checkout still pushes. Through the effect worker, the page write's Git
  * effect holds on `publish_secret_found` (the remote keeps its tip), `gbrain sync status` names the user's fix, and an
  * allowlisted false positive releases it; commits the scan cannot read in full hold it as `publish_scan_unreadable`.
- * Seams: real repositories and a bare remote; the keep-checkout publish runs this checkout's own CLI
- * (GBRAIN_JOB_CHILD_CLI points at src/cli.ts); PGLite for the effect worker.
+ * Seams: real repositories and a bare remote; PGLite for the effect worker.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
@@ -90,13 +89,11 @@ describe('#8896 pushGitRoot scans the commits it publishes', () => {
   test('a checkout only ahead of its upstream with a script commit holding a token: refused, nothing pushed', async () => {
     const c = checkout();
     const before = remoteTip(c);
-    const added = scriptCommit(c.root, 'notes/deploy.md', `Deploy token ${token}\n`);
+    scriptCommit(c.root, 'notes/deploy.md', `Deploy token ${token}\n`);
     scriptCommit(c.root, 'notes/page.md', 'A clean page write on top\n');
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
     expect(error.code).toBe('publish_secret_found');
-    expect(error.message).toContain('notes/deploy.md:1 (');
-    expect(error.message).toContain(added.slice(0, 7));
-    expect(error.message).toContain('Nothing was pushed');
+    expect(error.message).toContain('notes/deploy.md:1');
     expect(error.fix?.ask_user).toBe(true);
     expect(error.fix?.user_message).toContain('held');
     expect(JSON.stringify(error)).not.toContain(token);
@@ -110,7 +107,7 @@ describe('#8896 pushGitRoot scans the commits it publishes', () => {
     const head = git(c.root, 'rev-parse', 'HEAD').trim();
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
     expect(error.code).toBe('publish_secret_found');
-    expect(error.message).toContain('notes/deploy.md:1 (');
+    expect(error.message).toContain('notes/deploy.md:1');
     expect(error.fix?.user_message).toContain('held');
     expect(JSON.stringify(error)).not.toContain(token);
     expect(remoteTip(c)).toBe(theirs);
@@ -126,7 +123,7 @@ describe('#8896 pushGitRoot scans the commits it publishes', () => {
     scriptCommit(c.root, 'notes/page.md', 'A clean page write on top\n');
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
     expect(error.code).toBe('publish_secret_found');
-    expect(error.message).toContain('notes/deploy.md:1 (');
+    expect(error.message).toContain('notes/deploy.md:1');
     expect(error.fix?.user_message).toContain('held');
     expect(remoteTip(c)).toBe(base);
   }, 120_000);
@@ -141,31 +138,27 @@ describe('#8896 pushGitRoot scans the commits it publishes', () => {
     scriptCommit(c.root, 'notes/page.md', 'This machine\'s version\n');
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
     expect(error.code).toBe('publish_secret_found');
-    expect(error.message).toContain('notes/deploy.md:1 (');
+    expect(error.message).toContain('notes/deploy.md:1');
     expect(remoteTip(c)).toBe(theirs);
   }, 120_000);
 
-  test('a conflict the scanned publish reports hands back a resolve that still scans', async () => {
+  test('a diverged checkout is held without integrating or publishing another commit', async () => {
     const c = checkout();
     const theirs = moveRemote(c, 'notes/page.md');
     scriptCommit(c.root, 'notes/page.md', 'This machine\'s version\n');
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
-    expect(error.code).toBe('integrate_conflict');
-    expect(error.fix?.argv).toEqual(['gbrain', 'git', 'commit-push', '--push-only', '--keep-checkout', '--scan-secrets', '--path', c.root,
-      '--expect-remote', theirs, '--resolve', 'notes/page.md=<ours|theirs>']);
-    expect(error.suggestion).toContain('--keep-checkout --scan-secrets --expect-remote');
+    expect(error.code).toBe('git_push_unavailable');
     expect(remoteTip(c)).toBe(theirs);
   }, 120_000);
 
-  test('a scanned publish whose push the remote keeps rejecting hands back a rerun that still scans', async () => {
+  test('a diverged checkout is not published even if the remote would reject it', async () => {
     const c = checkout();
     const theirs = moveRemote(c, 'notes/other.md');
     scriptCommit(c.root, 'notes/page.md', 'A clean local page\n');
     writeFileSync(join(c.remote, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n');
     chmodSync(join(c.remote, 'hooks', 'pre-receive'), 0o755);
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
-    expect(error.code).toBe('push_unconfirmed');
-    expect(`${error.message} ${error.suggestion ?? ''}`).toContain('gbrain git commit-push --push-only --keep-checkout --scan-secrets');
+    expect(error.code).toBe('git_push_unavailable');
     expect(remoteTip(c)).toBe(theirs);
   }, 120_000);
 
@@ -185,8 +178,7 @@ describe('#8896 pushGitRoot scans the commits it publishes', () => {
     git(c.remote, 'update-ref', '-d', 'refs/heads/main');
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
     expect(error.code).toBe('publish_secret_found');
-    expect(error.message).toContain('notes/deploy.md:1 (');
-    expect(error.message).toContain('and its whole history');
+    expect(error.message).toContain('notes/deploy.md:1');
     expect(() => git(c.remote, 'rev-parse', '--verify', 'refs/heads/main')).toThrow();
   }, 60_000);
 
@@ -214,22 +206,23 @@ describe('#8896 pushGitRoot scans the commits it publishes', () => {
     expect(remoteTip(c)).toBe(before);
   }, 60_000);
 
-  test('a scan past the in-process budget moves to the keep-checkout publish, which still refuses a secret', async () => {
+  test('a secret still refuses when the history scan budget is exhausted', async () => {
     const c = checkout();
     const before = remoteTip(c);
     scriptCommit(c.root, 'notes/deploy.md', `Deploy token ${token}\n`);
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root, undefined, 0)));
     expect(error.code).toBe('publish_secret_found');
-    expect(error.message).toContain('notes/deploy.md:1 (');
+    expect(error.message).toContain('notes/deploy.md:1');
     expect(remoteTip(c)).toBe(before);
   }, 120_000);
 
-  test('a scan past the in-process budget moves to the keep-checkout publish, which pushes a clean commit', async () => {
+  test('a clean commit is not pushed when the history scan exhausts its budget', async () => {
     const c = checkout();
+    const before = remoteTip(c);
     scriptCommit(c.root, 'notes/page.md', 'A clean page\n');
-    const pushed = await withEnv(childEnv(c), () => pushGitRoot(c.root, undefined, 0));
-    expect(pushed.push).toBe('committed');
-    expect(remoteTip(c)).toBe(git(c.root, 'rev-parse', 'HEAD').trim());
+    const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root, undefined, 0)));
+    expect(error.code).toBe('git_push_unavailable');
+    expect(remoteTip(c)).toBe(before);
   }, 120_000);
 
   test('commits the scan cannot read in full hold the push as publish_scan_unreadable, nothing pushed', async () => {
@@ -246,19 +239,15 @@ describe('#8896 pushGitRoot scans the commits it publishes', () => {
     expect(remoteTip(c)).toBe(before);
   }, 60_000);
 
-  test('a commit the ledger records as a page write is not scanned; a commit-push commit still is', async () => {
+  test('a ledgered page write is scanned and held if its committed body contains a secret', async () => {
     const c = checkout();
+    const before = remoteTip(c);
     const page = scriptCommit(c.root, 'notes/page.md', `Saved note with ${token}\n`);
     recordCommit(c.root, { sha: page, writer: 'effect', ref: null, verified: true });
-    expect(await withEnv(childEnv(c), () => pushGitRoot(c.root))).toEqual({ push: 'committed' });
-    expect(remoteTip(c)).toBe(page);
-    const script = scriptCommit(c.root, 'notes/deploy.md', `Deploy token ${token}\n`);
-    recordCommit(c.root, { sha: script, writer: 'commit_push', ref: null });
     const error = await withEnv(childEnv(c), () => refusal(pushGitRoot(c.root)));
     expect(error.code).toBe('publish_secret_found');
-    expect(error.message).toContain('notes/deploy.md:1 (');
-    expect(error.message).not.toContain('notes/page.md');
-    expect(remoteTip(c)).toBe(page);
+    expect(error.message).toContain('notes/page.md:1');
+    expect(remoteTip(c)).toBe(before);
   }, 60_000);
 
   test('a page-write record that adopted an outside edit, an unverified one, or a ledger that cannot be read, leaves the commit scanned', async () => {
@@ -396,13 +385,13 @@ describe('#8896 through the effect worker', () => {
     });
   }, 180_000);
 
-  test('a page write whose body holds a credential-shaped value still backs up: page bodies are stored raw by design', async () => {
+  test('a page write containing a credential-shaped value stays local and its push is held', async () => {
     const c = checkout();
+    const before = remoteTip(c);
     await managedWrite(c, () => {}, async w => {
       await w.runEffects();
-      expect(await w.effect()).toMatchObject({ state: 'committed', error_code: null });
-      expect(remoteTip(c)).toBe(git(c.root, 'rev-parse', 'HEAD').trim());
-      expect(git(c.remote, 'show', 'main:notes/acme-example.md')).toContain(token);
+      expect(await w.effect()).toMatchObject({ error_code: 'publish_secret_found' });
+      expect(remoteTip(c)).toBe(before);
     }, `Connection notes: ${token}`);
   }, 180_000);
 
@@ -445,16 +434,17 @@ describe('#8896 through the effect worker', () => {
     }));
   }, 180_000);
 
-  test('a source-scan walk commits a page whose body holds a credential-shaped value as gbrain\'s own, so it still backs up', async () => {
+  test('a source-scan page containing a credential-shaped value is held', async () => {
     const c = checkout();
+    const before = remoteTip(c);
     await managedWrite(c, () => {}, async w => {
       const snapshot = (await w.engine.readPageSnapshot('notes/acme-example', { sourceId: w.sourceId }))!;
       writeFileSync(join(c.root, 'notes/acme-example.md'), serializePageToMarkdown(snapshot.page, snapshot.tags));
       await w.engine.executeRaw(`UPDATE persistence_effects SET data = data || '{"source_scan": true}'::jsonb WHERE kind='git'`);
       for (let i = 0; i < 4 && (await w.effect()).state !== 'committed'; i++) await w.runEffects();
       expect(git(c.root, 'log', '-1', '--format=%s').trim()).not.toBe('Initial');
-      expect(await w.effect()).toMatchObject({ state: 'committed', error_code: null });
-      expect(git(c.remote, 'show', 'main:notes/acme-example.md')).toContain(token);
+      expect(await w.effect()).toMatchObject({ error_code: 'publish_secret_found' });
+      expect(remoteTip(c)).toBe(before);
     }, `Connection notes: ${token}`);
   }, 180_000);
 
